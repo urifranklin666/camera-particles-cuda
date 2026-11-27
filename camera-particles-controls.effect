@@ -1,0 +1,106 @@
+uniform float4x4 ViewProj;
+uniform texture2d image;
+uniform texture2d person_mask;
+uniform texture2d person_foreground;
+uniform bool clean_edges;
+uniform float threshold;
+uniform float cleanup_floor;
+uniform float softness_power;
+uniform bool mask_particles;
+
+sampler_state linear_clamp {
+    Filter = Linear;
+    AddressU = Clamp;
+    AddressV = Clamp;
+};
+
+struct ImageVertex {
+    float4 position : POSITION;
+    float2 uv : TEXCOORD0;
+};
+
+struct ParticleVertex {
+    float4 position : POSITION;
+    float2 uv : TEXCOORD0;
+    float4 color : COLOR;
+};
+
+ImageVertex image_vertex(ImageVertex v)
+{
+    v.position = mul(float4(v.position.xyz, 1.0), ViewProj);
+    return v;
+}
+
+ParticleVertex particle_vertex(ParticleVertex v)
+{
+    v.position = mul(float4(v.position.xyz, 1.0), ViewProj);
+    return v;
+}
+
+float remap_opacity(float alpha)
+{
+    // All controls preserve the threshold's position as the 50% opacity contour.
+    bool background = alpha < threshold;
+    float coverage = background ? alpha / threshold : (1.0 - alpha) / (1.0 - threshold);
+    if (background)
+        coverage = clamp((coverage - cleanup_floor) / (1.0 - cleanup_floor), 0.0, 1.0);
+    if (softness_power != 1.0)
+        coverage = pow(coverage, softness_power);
+    return background ? 0.5 * coverage : 1.0 - 0.5 * coverage;
+}
+
+float4 draw_camera(ImageVertex v) : TARGET
+{
+    return image.Sample(linear_clamp, v.uv);
+}
+
+float4 draw_cutout(ImageVertex v) : TARGET
+{
+    float alpha = person_mask.Sample(linear_clamp, v.uv).r;
+    float4 color = image.Sample(linear_clamp, v.uv);
+    if (clean_edges && alpha < 0.98) {
+        float3 foreground = person_foreground.Sample(linear_clamp, v.uv).rgb * color.a;
+        color.rgb = lerp(color.rgb, foreground, 1.0 - smoothstep(0.75, 0.98, alpha));
+    }
+    return color * remap_opacity(alpha);
+}
+
+float4 draw_mask(ImageVertex v) : TARGET
+{
+    float value = remap_opacity(person_mask.Sample(linear_clamp, v.uv).r);
+    return float4(value, value, value, 1.0);
+}
+
+float4 draw_particle(ParticleVertex v) : TARGET
+{
+    float coverage = mask_particles ? (1.0 - remap_opacity(person_mask.Sample(linear_clamp, v.uv).r)) : 1.0;
+    return float4(v.color.rgb, v.color.a * coverage);
+}
+
+technique Draw {
+    pass {
+        vertex_shader = image_vertex(v);
+        pixel_shader = draw_camera(v);
+    }
+}
+
+technique Cutout {
+    pass {
+        vertex_shader = image_vertex(v);
+        pixel_shader = draw_cutout(v);
+    }
+}
+
+technique Mask {
+    pass {
+        vertex_shader = image_vertex(v);
+        pixel_shader = draw_mask(v);
+    }
+}
+
+technique Particles {
+    pass {
+        vertex_shader = particle_vertex(v);
+        pixel_shader = draw_particle(v);
+    }
+}
