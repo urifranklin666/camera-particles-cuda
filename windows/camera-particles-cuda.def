@@ -1,0 +1,7 @@
+EXPORTS
+    obs_module_set_pointer
+    obs_current_module
+    obs_module_ver
+    obs_module_name
+    obs_module_description
+    obs_module_load

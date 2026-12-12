@@ -4,6 +4,7 @@
 #include <chrono>
 #include <cstdint>
 #include <memory>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -19,6 +20,15 @@ struct HandObservation {
     std::array<Point, 5> fingertips;
 };
 
+struct FaceObservation {
+    // Eyes and mouth corners are named from the subject's point of view.
+    Point right_eye;
+    Point left_eye;
+    Point nose;
+    Point mouth_right;
+    Point mouth_left;
+};
+
 struct Frame {
     int width = 0;
     int height = 0;
@@ -28,12 +38,14 @@ struct Frame {
     unsigned generation = 0;
     std::chrono::steady_clock::time_point captured_at{};
     bool clean_edges = false;
+    bool face = false;
 };
 
 struct TrackingResult {
     std::vector<uint8_t> mask;
     std::vector<uint8_t> foreground;
     std::vector<HandObservation> hands;
+    std::optional<FaceObservation> face;
     int mask_width = 0;
     int mask_height = 0;
 

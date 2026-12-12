@@ -17,9 +17,10 @@ trap 'rm -rf -- "$temporary"' EXIT
 root="$temporary/$slug-source"
 mkdir -p "$root"
 cp -a -- VERSION LICENSE CHANGELOG.md THIRD-PARTY-NOTICES.md README.md docs \
-    CMakeLists.txt camera-particles-controls.effect hand-motion.cpp hand-motion.hpp \
-    plugin.cpp tracking.cpp tracking.hpp setup.sh install.sh requirements-runtime.lock \
-    scripts tests "$root/"
+    CMakeLists.txt cmake windows camera-particles-controls.effect hand-motion.cpp hand-motion.hpp \
+    plugin.cpp tracking.cpp tracking.hpp spectrum-analysis.cpp spectrum-analysis.hpp \
+    spectrum-source.cpp spectrum-source.hpp setup.sh install.sh requirements-runtime.lock \
+    requirements-runtime-windows.lock scripts tests "$root/"
 
 archive() {
     tar --sort=name --mtime="@${SOURCE_DATE_EPOCH:-0}" --owner=0 --group=0 --numeric-owner \

@@ -12,6 +12,18 @@ This fetches pinned dependencies, builds against the local OBS development packa
 
 Before distributing a new version, check the installed artifact in native OBS. Verify that it appears under **Effect Filters**, CUDA starts, the grayscale mask and cutout render, both mask sliders affect the preview, and hand sparks disappear after tracking is lost. Check ember occlusion and try switching between cutout and camera modes.
 
+## Build for Windows
+
+The Windows module is cross-compiled on Linux. Install the MinGW-w64 GCC toolchain, CMake, `curl`, `unzip`, and optionally Wine, then run the build script.
+
+```sh
+./scripts/build-windows.sh
+```
+
+This fetches the pinned OBS Studio Windows release and matching libobs headers into `.deps/windows`, builds with [the MinGW toolchain file](../cmake/mingw-w64-x86_64.cmake), runs the unit test under Wine when available, and stages the plugin under `dist/windows`. `./scripts/package-release-windows.sh` builds and writes `camera-particles-cuda-VERSION-windows-x64.zip` with its SHA-256 file to `dist/releases/`. The zip holds the module, the installer, and the corresponding source under `source/`.
+
+Before distributing a Windows archive, run `install.cmd` from an extracted copy on Windows with an NVIDIA GPU and repeat the OBS checks above. Confirm that the effect compiles under Direct3D 11 by checking the OBS log for shader errors.
+
 ## Create release assets
 
 Update [VERSION](../VERSION) and [CHANGELOG.md](../CHANGELOG.md), then build the archives with the release script.

@@ -7,6 +7,20 @@ uniform float threshold;
 uniform float cleanup_floor;
 uniform float softness_power;
 uniform bool mask_particles;
+uniform float particle_occlusion;
+uniform bool halftone;
+uniform float2 image_size;
+uniform float halftone_spacing;
+uniform float dissolve_progress;
+uniform float echo_opacity;
+uniform bool echo_occluded;
+uniform float elapsed;
+uniform float4 smoke_color;
+uniform float smoke_opacity;
+uniform bool smoke_occluded;
+uniform float2 eye_first;
+uniform float2 eye_second;
+uniform float face_amount;
 
 sampler_state linear_clamp {
     Filter = Linear;
@@ -54,6 +68,39 @@ float4 draw_camera(ImageVertex v) : TARGET
     return image.Sample(linear_clamp, v.uv);
 }
 
+float4 print_color(float2 uv, float4 camera_color)
+{
+    if (!halftone)
+        return camera_color;
+
+    float2 pixel = uv * image_size / halftone_spacing;
+    float2 rotated = float2(pixel.x - pixel.y, pixel.x + pixel.y) * 0.7071068;
+    float2 cell = floor(rotated) + 0.5;
+    float2 center = float2(cell.x + cell.y, cell.y - cell.x) * 0.7071068;
+    float4 tone = image.Sample(linear_clamp, center * halftone_spacing / image_size);
+    float3 rgb = tone.rgb / max(tone.a, 0.001);
+    float luma = dot(rgb, float3(0.2126, 0.7152, 0.0722));
+    float radius = sqrt(1.0 - clamp(luma, 0.0, 1.0)) * 0.64;
+    float rim = 0.65 / halftone_spacing;
+    float dot_mask = (1.0 - smoothstep(radius - rim, radius + rim, length(rotated - cell)))
+        * smoothstep(0.0, 0.14, radius);
+    float3 paper = float3(0.94, 0.89, 0.76);
+    float3 ink = lerp(float3(0.035, 0.028, 0.035), float3(0.68, 0.23, 0.075),
+                      smoothstep(0.22, 0.76, luma));
+    return float4(lerp(paper, ink, dot_mask) * camera_color.a, camera_color.a);
+}
+
+float4 draw_halftone(ImageVertex v) : TARGET
+{
+    return print_color(v.uv, image.Sample(linear_clamp, v.uv));
+}
+
+float dissolve_noise(float2 uv)
+{
+    float2 blocks = floor(uv * image_size / max(3.0, min(image_size.x, image_size.y) / 125.0));
+    return frac(sin(dot(blocks, float2(12.9898, 78.233))) * 43758.5453);
+}
+
 float4 draw_cutout(ImageVertex v) : TARGET
 {
     float alpha = person_mask.Sample(linear_clamp, v.uv).r;
@@ -62,7 +109,123 @@ float4 draw_cutout(ImageVertex v) : TARGET
         float3 foreground = person_foreground.Sample(linear_clamp, v.uv).rgb * color.a;
         color.rgb = lerp(color.rgb, foreground, 1.0 - smoothstep(0.75, 0.98, alpha));
     }
-    return color * remap_opacity(alpha);
+    color = print_color(v.uv, color);
+    float opacity = remap_opacity(alpha);
+    if (dissolve_progress > 0.0) {
+        float2 probe = float2(0.025, 0.025) * min(image_size.x, image_size.y) / image_size;
+        float inset = min(min(person_mask.Sample(linear_clamp, v.uv + float2(probe.x, 0.0)).r,
+                              person_mask.Sample(linear_clamp, v.uv - float2(probe.x, 0.0)).r),
+                          min(person_mask.Sample(linear_clamp, v.uv + float2(0.0, probe.y)).r,
+                              person_mask.Sample(linear_clamp, v.uv - float2(0.0, probe.y)).r));
+        float order = 0.08 + 0.56 * dissolve_noise(v.uv) + 0.26 * inset;
+        float visibility = smoothstep(dissolve_progress - 0.04, dissolve_progress + 0.04, order);
+        float rim = (1.0 - smoothstep(0.0, 0.10, abs(order - dissolve_progress))) * visibility;
+        color.rgb = lerp(color.rgb, float3(1.0, 0.37, 0.065) * color.a, rim);
+        opacity *= visibility;
+    }
+    return color * opacity;
+}
+
+float4 draw_echo(ImageVertex v) : TARGET
+{
+    float4 color = image.Sample(linear_clamp, v.uv);
+    float occlusion = echo_occluded ? remap_opacity(person_mask.Sample(linear_clamp, v.uv).r) : 0.0;
+    color.rgb = lerp(color.rgb, float3(1.0, 0.46, 0.19) * color.a, 0.52);
+    return color * (echo_opacity * (1.0 - occlusion));
+}
+
+float hash21(float2 p)
+{
+    return frac(sin(dot(p, float2(127.1, 311.7))) * 43758.5453);
+}
+
+float value_noise(float2 p)
+{
+    float2 cell = floor(p);
+    float2 blend = frac(p);
+    blend = blend * blend * (3.0 - 2.0 * blend);
+    return lerp(lerp(hash21(cell), hash21(cell + float2(1.0, 0.0)), blend.x),
+                lerp(hash21(cell + float2(0.0, 1.0)), hash21(cell + float2(1.0, 1.0)), blend.x), blend.y);
+}
+
+float fbm(float2 p)
+{
+    return 0.5 * value_noise(p) + 0.3 * value_noise(p * 2.1 + 17.0) + 0.2 * value_noise(p * 4.3 + 41.0);
+}
+
+float4 draw_smoke(ImageVertex v) : TARGET
+{
+    // Each pixel looks down through drifting air. Smoke appears where that path meets the person.
+    float2 aspect = float2(image_size.x / image_size.y, 1.0);
+    float2 p = v.uv * aspect;
+    float2 drift = float2(fbm(p * 3.1 + float2(0.0, elapsed * 0.55)) - 0.5,
+                          fbm(p * 2.7 + float2(19.0, elapsed * 0.4)) - 0.5);
+    // A per-pixel offset turns the sample steps into fine grain where they would show as bands.
+    float2 pixel = v.uv * image_size;
+    float grain = frac(52.9829189 * frac(dot(pixel, float2(0.06711056, 0.00583715))));
+    float density = 0.0;
+    for (int i = 0; i < 12; i++) {
+        float rise = (float(i) + grain) / 12.0;
+        float2 origin = v.uv + float2(drift.x * 0.16 * rise / aspect.x, 0.30 * rise + drift.y * 0.05 * rise);
+        density += remap_opacity(person_mask.Sample(linear_clamp, origin).r) * (1.0 - rise);
+    }
+    density = clamp(density / 3.6, 0.0, 1.0);
+    // Stretched noise scrolling upward breaks the haze into rising strands.
+    float wisps = fbm(float2(p.x * 7.0 + drift.x * 2.5, p.y * 2.6 + elapsed * 0.8));
+    density *= smoothstep(0.34, 0.62, wisps + density * 0.22);
+    float occlusion = smoke_occluded ? remap_opacity(person_mask.Sample(linear_clamp, v.uv).r) : 0.0;
+    float alpha = density * smoke_opacity * (1.0 - occlusion);
+    return float4(smoke_color.rgb * alpha, alpha);
+}
+
+float4 draw_possession(ImageVertex v) : TARGET
+{
+    // Face space is measured in eye distances, with x along the eyes and y toward the chin.
+    float2 aspect = float2(image_size.x / image_size.y, 1.0);
+    float2 first = eye_first * aspect;
+    float2 second = eye_second * aspect;
+    float2 p = v.uv * aspect;
+    float span = max(distance(first, second), 0.0001);
+    float2 across = (second - first) / span;
+    float2 down = float2(-across.y, across.x);
+    float2 offset = p - ((first + second) * 0.5 + down * span * 0.45);
+    float2 face = float2(dot(offset, across), dot(offset, down)) / span;
+    float amount = (1.0 - smoothstep(0.9, 1.9, length(face * float2(1.0, 0.72)))) * face_amount;
+
+    float row = floor(v.uv.y * image_size.y / max(2.0, image_size.y / 180.0));
+    float tick = floor(elapsed * 14.0);
+    float burst = step(0.55, hash21(float2(tick, 3.7)));
+    float tear = (hash21(float2(row, tick)) - 0.5) * step(0.72, hash21(float2(row * 0.37, tick + 9.0)));
+    float2 writhe = float2(fbm(face * 2.3 + float2(0.0, elapsed * 0.9)),
+                           fbm(face * 2.3 + float2(31.0, -elapsed * 0.8))) - 0.5;
+    float2 uv = v.uv + writhe * 0.10 * span * amount / aspect;
+    uv.x += tear * 0.09 * span * amount * burst / aspect.x;
+    float split = 0.035 * span * amount / aspect.x;
+
+    float4 color = image.Sample(linear_clamp, uv);
+    color.r = image.Sample(linear_clamp, uv + float2(split, 0.0)).r;
+    color.b = image.Sample(linear_clamp, uv - float2(split, 0.0)).b;
+    float luma = dot(color.rgb, float3(0.2126, 0.7152, 0.0722));
+    color.rgb = lerp(color.rgb, luma * float3(0.78, 0.9, 0.86), 0.75 * amount);
+    float veins = 1.0 - smoothstep(0.0, 0.03, abs(fbm(face * 5.0 + 3.0) - 0.5));
+    color.rgb *= 1.0 - 0.45 * veins * amount;
+    float first_socket = distance(p, first) / span;
+    float second_socket = distance(p, second) / span;
+    float sockets = exp(-first_socket * first_socket * 22.0) + exp(-second_socket * second_socket * 22.0);
+    color.rgb *= 1.0 - 0.92 * clamp(sockets, 0.0, 1.0) * face_amount;
+    return color;
+}
+
+float4 draw_glow(ParticleVertex v) : TARGET
+{
+    // The quad's texture coordinates run from -1 to 1 around the eye.
+    float radius = length(v.uv);
+    float core = exp(-radius * radius * 40.0);
+    float halo = exp(-radius * radius * 5.0) * 0.55;
+    float streak = exp(-abs(v.uv.y) * 14.0) * exp(-v.uv.x * v.uv.x * 3.0) * 0.35;
+    float glow = clamp((core + halo + streak) * v.color.a, 0.0, 1.0) * (1.0 - smoothstep(0.7, 1.0, radius));
+    float3 rgb = lerp(v.color.rgb, float3(1.0, 1.0, 1.0), core * 0.8);
+    return float4(rgb * glow, glow * 0.5);
 }
 
 float4 draw_mask(ImageVertex v) : TARGET
@@ -73,7 +236,8 @@ float4 draw_mask(ImageVertex v) : TARGET
 
 float4 draw_particle(ParticleVertex v) : TARGET
 {
-    float coverage = mask_particles ? (1.0 - remap_opacity(person_mask.Sample(linear_clamp, v.uv).r)) : 1.0;
+    float coverage = mask_particles
+        ? (1.0 - remap_opacity(person_mask.Sample(linear_clamp, v.uv).r) * particle_occlusion) : 1.0;
     return float4(v.color.rgb, v.color.a * coverage);
 }
 
@@ -102,5 +266,40 @@ technique Particles {
     pass {
         vertex_shader = particle_vertex(v);
         pixel_shader = draw_particle(v);
+    }
+}
+
+technique Halftone {
+    pass {
+        vertex_shader = image_vertex(v);
+        pixel_shader = draw_halftone(v);
+    }
+}
+
+technique Echo {
+    pass {
+        vertex_shader = image_vertex(v);
+        pixel_shader = draw_echo(v);
+    }
+}
+
+technique Smoke {
+    pass {
+        vertex_shader = image_vertex(v);
+        pixel_shader = draw_smoke(v);
+    }
+}
+
+technique Possession {
+    pass {
+        vertex_shader = image_vertex(v);
+        pixel_shader = draw_possession(v);
+    }
+}
+
+technique Glow {
+    pass {
+        vertex_shader = particle_vertex(v);
+        pixel_shader = draw_glow(v);
     }
 }

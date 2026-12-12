@@ -1,7 +1,16 @@
 #include "tracking.hpp"
 
+#ifdef _WIN32
+// The plugin loads onnxruntime.dll from its private runtime folder at run time.
+// System32 can hold an older copy that an import table would resolve to.
+#define ORT_API_MANUAL_INIT
+#endif
 #include <onnxruntime_cxx_api.h>
+#ifdef _WIN32
+#include <windows.h>
+#else
 #include <dlfcn.h>
+#endif
 
 #include <algorithm>
 #include <array>
@@ -15,8 +24,59 @@ namespace {
 constexpr int palm_size = 192;
 constexpr int hand_size = 224;
 constexpr int palm_anchors = 2016;
+constexpr int face_size = 640;
 
-void load_cuda_libraries(const std::filesystem::path &runtime_dir)
+#ifdef _WIN32
+HMODULE load_library(const std::filesystem::path &path)
+{
+    // The altered search path resolves each library's imports from its own folder.
+    const HMODULE module = LoadLibraryExW(path.c_str(), nullptr, LOAD_WITH_ALTERED_SEARCH_PATH);
+    if (!module)
+        throw std::runtime_error("Runtime library " + path.filename().u8string() +
+                                 ": Windows error " + std::to_string(GetLastError()));
+    return module;
+}
+
+void load_runtime(const std::filesystem::path &runtime_dir)
+{
+    static std::once_flag loaded;
+    std::call_once(loaded, [&] {
+        const auto onnxruntime = load_library(runtime_dir / "onnxruntime.dll");
+        using GetApiBase = const OrtApiBase *(ORT_API_CALL *)(void);
+        const auto get_api_base = reinterpret_cast<GetApiBase>(
+            reinterpret_cast<void *>(GetProcAddress(onnxruntime, "OrtGetApiBase")));
+        const OrtApi *api = get_api_base ? get_api_base()->GetApi(ORT_API_VERSION) : nullptr;
+        if (!api)
+            throw std::runtime_error("onnxruntime.dll does not provide ONNX Runtime API " +
+                                     std::to_string(ORT_API_VERSION));
+        Ort::InitApi(api);
+
+        // cuDNN opens its component libraries by name, so load them by path first.
+        const wchar_t *libraries[] = {
+            L"nvrtc64_120_0.dll",
+            L"cudart64_12.dll",
+            L"nvJitLink_120_0.dll",
+            L"cublasLt64_12.dll",
+            L"cublas64_12.dll",
+            L"curand64_10.dll",
+            L"cufft64_11.dll",
+            L"cudnn64_9.dll",
+            L"cudnn_ops64_9.dll",
+            L"cudnn_cnn64_9.dll",
+            L"cudnn_adv64_9.dll",
+            L"cudnn_graph64_9.dll",
+            L"cudnn_heuristic64_9.dll",
+            L"cudnn_engines_precompiled64_9.dll",
+            L"cudnn_engines_runtime_compiled64_9.dll",
+            L"cudnn_engines_tensor_ir64_9.dll",
+            L"cudnn_ext64_9.dll",
+        };
+        for (const auto *library : libraries)
+            load_library(runtime_dir / library);
+    });
+}
+#else
+void load_runtime(const std::filesystem::path &runtime_dir)
 {
     static std::once_flag loaded;
     std::call_once(loaded, [&] {
@@ -38,10 +98,10 @@ void load_cuda_libraries(const std::filesystem::path &runtime_dir)
         }
     });
 }
+#endif
 
-Ort::SessionOptions cuda_options(const std::filesystem::path &runtime_dir)
+Ort::SessionOptions cuda_options()
 {
-    load_cuda_libraries(runtime_dir);
     Ort::SessionOptions options;
     options.SetIntraOpNumThreads(1);
     options.SetGraphOptimizationLevel(GraphOptimizationLevel::ORT_ENABLE_ALL);
@@ -169,17 +229,20 @@ struct Tracker::Impl {
     std::chrono::steady_clock::time_point matte_time{};
     Ort::Session palm;
     Ort::Session hand;
+    Ort::Session face;
     std::vector<float> input;
 
-    Impl(const std::filesystem::path &dir, const std::filesystem::path &runtime_dir)
-        : options(cuda_options(runtime_dir)),
+    explicit Impl(const std::filesystem::path &dir)
+        : options(cuda_options()),
           person(env, (dir / "rvm_mobilenetv3_fp32.onnx").c_str(), options),
           palm(env, (dir / "palm_detection_mediapipe_2023feb.onnx").c_str(), options),
-          hand(env, (dir / "handpose_estimation_mediapipe_2023feb.onnx").c_str(), options)
+          hand(env, (dir / "handpose_estimation_mediapipe_2023feb.onnx").c_str(), options),
+          face(env, (dir / "face_detection_yunet_2023mar.onnx").c_str(), options)
     {
         require_cuda(person, "Person matting");
         require_cuda(palm, "Palm detection");
         require_cuda(hand, "Hand landmarks");
+        require_cuda(face, "Face detection");
     }
 
     void matte(const Frame &frame, TrackingResult &result)
@@ -326,11 +389,66 @@ struct Tracker::Impl {
                                                  output[1].GetTensorData<float>(), scale, padding))
             locate_hand(frame, detection, result);
     }
+
+    void locate_face(const Frame &frame, TrackingResult &result)
+    {
+        // YuNet takes a letterboxed planar BGR image with values from 0 to 255.
+        const float scale = float(face_size) / std::max(frame.width, frame.height);
+        const Point padding{(face_size - frame.width * scale) / 2, (face_size - frame.height * scale) / 2};
+        const size_t plane = size_t(face_size) * face_size;
+        input.resize(3 * plane);
+        for (int y = 0; y < face_size; ++y) {
+            for (int x = 0; x < face_size; ++x) {
+                const auto rgb = sample(frame, (x + 0.5f - padding.x) / scale, (y + 0.5f - padding.y) / scale, true);
+                const size_t i = size_t(y) * face_size + x;
+                input[i] = rgb[2] * 255.0f;
+                input[plane + i] = rgb[1] * 255.0f;
+                input[2 * plane + i] = rgb[0] * 255.0f;
+            }
+        }
+        const auto output = infer(face, "input", std::array<int64_t, 4>{1, 3, face_size, face_size}, input,
+                                  std::array{"cls_8", "cls_16", "cls_32", "obj_8", "obj_16", "obj_32",
+                                             "bbox_8", "bbox_16", "bbox_32", "kps_8", "kps_16", "kps_32"});
+
+        // The effects follow one face. Keep the largest confident detection.
+        float best_area = 0;
+        for (int level = 0; level < 3; ++level) {
+            const int stride = 8 << level;
+            const int columns = face_size / stride;
+            const float *confidence = output[level].GetTensorData<float>();
+            const float *objectness = output[3 + level].GetTensorData<float>();
+            const float *boxes = output[6 + level].GetTensorData<float>();
+            const float *keypoints = output[9 + level].GetTensorData<float>();
+            for (int i = 0; i < columns * columns; ++i) {
+                const float score = std::sqrt(std::clamp(confidence[i], 0.0f, 1.0f) *
+                                              std::clamp(objectness[i], 0.0f, 1.0f));
+                if (!(score >= 0.7f))
+                    continue;
+                const float area = std::exp(boxes[i * 4 + 2]) * std::exp(boxes[i * 4 + 3]) * stride * stride;
+                if (!(area > best_area))
+                    continue;
+                const auto landmark = [&](int index) {
+                    const float x = (keypoints[i * 10 + index * 2] + i % columns) * stride;
+                    const float y = (keypoints[i * 10 + index * 2 + 1] + i / columns) * stride;
+                    return Point{(x - padding.x) / scale / frame.width, (y - padding.y) / scale / frame.height};
+                };
+                const FaceObservation candidate{landmark(0), landmark(1), landmark(2), landmark(3), landmark(4)};
+                const auto finite = [](Point point) { return std::isfinite(point.x) && std::isfinite(point.y); };
+                if (!finite(candidate.right_eye) || !finite(candidate.left_eye) || !finite(candidate.nose) ||
+                    !finite(candidate.mouth_right) || !finite(candidate.mouth_left))
+                    continue;
+                best_area = area;
+                result.face = candidate;
+            }
+        }
+    }
 };
 
 Tracker::Tracker(const std::string &model_dir, const std::string &runtime_dir)
-    : impl(std::make_unique<Impl>(model_dir, runtime_dir))
 {
+    // OBS supplies UTF-8 paths. The runtime has to be in place before any ONNX Runtime call.
+    load_runtime(std::filesystem::u8path(runtime_dir));
+    impl = std::make_unique<Impl>(std::filesystem::u8path(model_dir));
 }
 Tracker::~Tracker() = default;
 
@@ -343,6 +461,8 @@ TrackingResult Tracker::run(const Frame &frame)
         impl->matte(frame, result);
     if (frame.hands)
         impl->locate_hands(frame, result);
+    if (frame.face)
+        impl->locate_face(frame, result);
     return result;
 }
 }
